@@ -1,5 +1,9 @@
-
 import re
+import os
+import time
+
+from dotenv import load_dotenv
+from google import genai
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -16,6 +20,16 @@ from sentence_transformers import SentenceTransformer, util
 
 OPENALEX_URL = "https://api.openalex.org/works"
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+load_dotenv()
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = "gemini-3.5-flash"
+
+gemini_client = (
+    genai.Client(api_key=GEMINI_API_KEY)
+    if GEMINI_API_KEY
+    else None
+)
 
 # Model akan dimuat satu kali saat server mulai.
 model: SentenceTransformer | None = None
@@ -74,7 +88,12 @@ class AssistantRequest(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     abstract: str = Field(default="", max_length=15000)
     question: str = Field(min_length=3, max_length=500)
-
+    
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=5000)
+    history: list[dict[str, Any]] = Field(default_factory=list)
+    paper_title: str = Field(default="", max_length=500)
+    paper_abstract: str = Field(default="", max_length=15000)
 
 # =========================================================
 # HELPER FUNCTIONS
@@ -390,3 +409,95 @@ def research_assistant(request: AssistantRequest):
         "source": "abstract",
         "model": MODEL_NAME,
     }
+
+
+# =========================================================
+# GEMINI AI CHAT ASSISTANT
+# =========================================================
+
+@app.post("/api/chat")
+def gemini_chat(request: ChatRequest):
+    if gemini_client is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Gemini API key is not configured.",
+        )
+
+    # Menyiapkan konteks paper
+    paper_context = (
+        f"Judul paper: {request.paper_title or 'Tidak tersedia'}\n"
+        f"Abstrak paper:\n"
+        f"{request.paper_abstract or 'Tidak tersedia'}"
+    )
+
+    # Menyiapkan riwayat percakapan
+    conversation_history = []
+
+    for item in request.history[-10:]:
+        role = item.get("role", "")
+        content = item.get("content", "")
+
+        if role not in ("user", "assistant", "model"):
+            continue
+
+        if not isinstance(content, str) or not content.strip():
+            continue
+
+        gemini_role = "model" if role == "assistant" else role
+
+        conversation_history.append(
+            f"{gemini_role}: {content[:5000]}"
+        )
+
+    history_text = "\n".join(conversation_history)
+
+    prompt = f"""
+Kamu adalah ResearchFinder AI, asisten akademik
+yang membantu pengguna memahami dan menganalisis paper ilmiah.
+
+INSTRUKSI:
+1. Jawab menggunakan bahasa yang sama dengan pengguna.
+2. Berikan jawaban yang jelas, terstruktur, dan mudah dipahami.
+3. Gunakan konteks paper jika relevan.
+4. Jangan mengarang informasi yang tidak tersedia.
+5. Jika informasi tidak ditemukan dalam abstrak,
+   jelaskan keterbatasan tersebut.
+6. Gunakan Markdown jika diperlukan, seperti heading,
+   bullet points, dan bold.
+
+KONTEKS PAPER:
+{paper_context}
+
+RIWAYAT PERCAKAPAN:
+{history_text or "Belum ada percakapan sebelumnya."}
+
+PERTANYAAN PENGGUNA:
+{request.message}
+"""
+
+    try:
+        response = gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+        )
+
+        answer = response.text
+
+        if not answer:
+            raise ValueError("Gemini returned an empty response.")
+
+        return {
+            "answer": answer,
+            "evidence": [],
+            "source": "gemini",
+            "model": GEMINI_MODEL,
+        }
+
+    except Exception as exc:
+        print(f"Gemini API error: {exc}")
+
+        raise HTTPException(
+            status_code=502,
+            detail="Gemini AI is temporarily unavailable. Please try again.",
+        ) from exc
+
